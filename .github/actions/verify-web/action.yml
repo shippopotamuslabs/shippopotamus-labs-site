@@ -1,0 +1,16 @@
+name: Build and test (web)
+description: >-
+  Single-sourced install + test + build step sequence shared by the
+  CI gate. Runs in web/: npm test is vitest run, and npm run build
+  is tsc -b && vite build, so type errors fail here too.
+
+runs:
+  using: composite
+  steps:
+    - name: Install dependencies, test, and build
+      shell: bash
+      working-directory: web
+      run: |
+        npm ci
+        npm test
+        npm run build

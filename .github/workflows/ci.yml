@@ -1,0 +1,77 @@
+name: CI
+
+# CI gate (mirrors cloud-agent-compute's gate model, scaled to this
+# repo's two fast suites):
+#   - pull_request runs are the merge gate: "Web: build and test" and
+#     "API: build and test" are required status checks on main
+#     alongside the Chomp review.
+#   - push runs on main validate the merged tree.
+# There are no per-path legs: both suites run in a few minutes at
+# most, so path filtering would save less than it risks. Web setup
+# and verify steps are single-sourced in .github/actions/ (local
+# composites; jobs keep their own checkout step, which must run
+# before a local action can be read from the workspace).
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+# A newer run for the same event and ref supersedes the older one:
+# PR runs and push runs validate trees, not individual commits, so a
+# superseded tree's result can never matter.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main') }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify-web:
+    name: "Web: build and test"
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: ./.github/actions/setup-node
+
+      - uses: ./.github/actions/verify-web
+
+  verify-api:
+    name: "API: build and test"
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # cache is off: this module is stdlib-only with no go.sum, so
+      # there are no dependencies to cache.
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: api/go.mod
+          cache: false
+
+      - name: Check formatting (gofmt)
+        working-directory: api
+        run: |
+          files="$(gofmt -l .)"
+          if [ -n "$files" ]; then
+            echo "gofmt reports unformatted files:"
+            echo "$files"
+            exit 1
+          fi
+
+      - name: Vet
+        working-directory: api
+        run: go vet ./...
+
+      - name: Test
+        working-directory: api
+        run: go test ./...

@@ -1,7 +1,7 @@
 // shippopotamus-labs-api: the API behind shippopotamuslabs.com.
 //
 // Its one job is the public Requests page. Feature requests and bug
-// reports live in Linear; this service is the public window onto
+// reports live in Plane; this service is the public window onto
 // them, governed by labels:
 //
 //   - An issue is publicly visible ONLY while it carries the "public"
@@ -11,15 +11,16 @@
 //   - Issues submitted from the website are born with "public", the
 //     type and app labels, and a "website" source label.
 //
-// The public list exposes only an issue's number, title, app, type,
-// workflow state, and date — never descriptions, comments, assignees,
-// or internal URLs.
+// The public list exposes only an issue's identifier, title, app,
+// type, state, and date — never descriptions or internal IDs.
 //
-// Configuration is entirely from the environment: LINEAR_API_KEY,
-// LINEAR_TEAM_ID, PORT (default 8080). Without the Linear settings
-// the service still runs: the list endpoint returns an empty array
-// with an X-Requests-Configured: false header, and submissions get a
-// calm 503, so the site can say "requests are opening soon".
+// Configuration is entirely from the environment: PLANE_API_KEY,
+// PLANE_PROJECT_ID, PLANE_WORKSPACE_SLUG, PLANE_API_BASE_URL, PORT
+// (default 8080), DAILY_SUBMISSION_LIMIT (default 50). Without
+// PLANE_API_KEY the service still runs: the list endpoint returns
+// an empty array with an X-Requests-Configured: false header, and
+// submissions get a calm 503, so the site can say "requests are
+// opening soon".
 package main
 
 import (
@@ -27,10 +28,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/mail"
+	"net/url"
 	"os"
 	"sort"
 	"strconv"
@@ -40,15 +43,22 @@ import (
 )
 
 const serviceName = "shippopotamus-labs-api"
-const linearEndpoint = "https://api.linear.app/graphql"
+
+const (
+	defaultPlaneProjectID = "39d0465f-e8ca-4868-addb-630b66e37adc"
+	defaultPlaneWorkspace = "shippopotamus-labs"
+	defaultPlaneBaseURL   = "https://api.plane.so/api/v1"
+)
 
 // ---------- configuration ----------
 
 type config struct {
-	linearAPIKey string
-	linearTeamID string
-	port         string
-	dailyLimit   int
+	planeAPIKey    string
+	planeProjectID string
+	planeWorkspace string
+	planeBaseURL   string
+	port           string
+	dailyLimit     int
 }
 
 func loadConfig() config {
@@ -56,9 +66,20 @@ func loadConfig() config {
 	if port == "" {
 		port = "8080"
 	}
+	projectID := os.Getenv("PLANE_PROJECT_ID")
+	if projectID == "" {
+		projectID = defaultPlaneProjectID
+	}
+	workspace := os.Getenv("PLANE_WORKSPACE_SLUG")
+	if workspace == "" {
+		workspace = defaultPlaneWorkspace
+	}
+	baseURL := os.Getenv("PLANE_API_BASE_URL")
+	if baseURL == "" {
+		baseURL = defaultPlaneBaseURL
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
 	// Global ceiling on submissions per UTC day, across all IPs.
-	// Per-IP limits do not stop a distributed flood from filling
-	// Linear with junk; this does. Far above legitimate volume.
 	dailyLimit := 50
 	if v := os.Getenv("DAILY_SUBMISSION_LIMIT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n > 0 {
@@ -66,18 +87,18 @@ func loadConfig() config {
 		}
 	}
 	return config{
-		linearAPIKey: os.Getenv("LINEAR_API_KEY"),
-		linearTeamID: os.Getenv("LINEAR_TEAM_ID"),
-		port:         port,
-		dailyLimit:   dailyLimit,
+		planeAPIKey:    os.Getenv("PLANE_API_KEY"),
+		planeProjectID: projectID,
+		planeWorkspace: workspace,
+		planeBaseURL:   baseURL,
+		port:           port,
+		dailyLimit:     dailyLimit,
 	}
 }
 
-// configured reports whether the Linear integration can run. Both
-// the key and the team are required: submissions need a team, and
-// there is nothing public to read without the key.
+// configured reports whether the Plane integration can run.
 func (c config) configured() bool {
-	return c.linearAPIKey != "" && c.linearTeamID != ""
+	return c.planeAPIKey != "" && c.planeProjectID != ""
 }
 
 // ---------- label scheme ----------
@@ -111,41 +132,64 @@ func neededLabels() []string {
 	return names
 }
 
-// labelCache resolves label names to Linear IDs once and caches them.
-// IDs are what issueCreate wants; reads filter by name instead.
-type labelCache struct {
-	mu  sync.Mutex
-	ids map[string]string
+// ---------- Plane cache ----------
+
+type namedRef struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
 }
 
-func (lc *labelCache) resolve(ctx context.Context, client *linearClient) error {
-	const query = `query { issueLabels(first: 250) { nodes { id name } } }`
-	var data struct {
-		IssueLabels struct {
-			Nodes []struct {
-				ID   string `json:"id"`
-				Name string `json:"name"`
-			} `json:"nodes"`
-		} `json:"issueLabels"`
-	}
-	if err := client.graphQL(ctx, query, nil, &data); err != nil {
-		return err
-	}
-	found := map[string]string{}
-	for _, n := range data.IssueLabels.Nodes {
-		found[n.Name] = n.ID
-	}
-	lc.mu.Lock()
-	lc.ids = found
-	lc.mu.Unlock()
-	var missing []string
-	for _, name := range neededLabels() {
-		if _, ok := found[name]; !ok {
-			missing = append(missing, name)
+type planeCache struct {
+	mu                sync.Mutex
+	labelIDsByName    map[string]string
+	labelNamesByID    map[string]string
+	stateNamesByID    map[string]string
+	projectIdentifier string
+}
+
+func (pc *planeCache) resolve(ctx context.Context, client *planeClient) error {
+	labels, errLabels := client.listLabels(ctx)
+	states, errStates := client.listStates(ctx)
+	identifier, errIdent := client.projectIdentifier(ctx)
+	if errLabels == nil {
+		byName := make(map[string]string, len(labels))
+		byID := make(map[string]string, len(labels))
+		for _, l := range labels {
+			byName[l.Name] = l.ID
+			byID[l.ID] = l.Name
+		}
+		pc.mu.Lock()
+		pc.labelIDsByName = byName
+		pc.labelNamesByID = byID
+		pc.mu.Unlock()
+		var missing []string
+		for _, name := range neededLabels() {
+			if _, ok := byName[name]; !ok {
+				missing = append(missing, name)
+			}
+		}
+		if len(missing) > 0 {
+			slog.Warn("some Plane labels do not exist yet", "missing", missing)
 		}
 	}
-	if len(missing) > 0 {
-		slog.Warn("some Linear labels do not exist yet", "missing", missing)
+	if errStates == nil {
+		byID := make(map[string]string, len(states))
+		for _, s := range states {
+			byID[s.ID] = s.Name
+		}
+		pc.mu.Lock()
+		pc.stateNamesByID = byID
+		pc.mu.Unlock()
+	}
+	if errIdent == nil && identifier != "" {
+		pc.mu.Lock()
+		pc.projectIdentifier = identifier
+		pc.mu.Unlock()
+	}
+	for _, err := range []error{errLabels, errStates, errIdent} {
+		if err != nil {
+			return err
+		}
 	}
 	return nil
 }
@@ -153,13 +197,13 @@ func (lc *labelCache) resolve(ctx context.Context, client *linearClient) error {
 // idsFor returns the cached IDs for the given label names. If any is
 // missing it attempts one fresh resolution; ok is false when any
 // requested label still has no ID.
-func (lc *labelCache) idsFor(ctx context.Context, client *linearClient, names ...string) (ids []string, ok bool) {
+func (pc *planeCache) idsFor(ctx context.Context, client *planeClient, names ...string) (ids []string, ok bool) {
 	get := func() ([]string, bool) {
-		lc.mu.Lock()
-		defer lc.mu.Unlock()
+		pc.mu.Lock()
+		defer pc.mu.Unlock()
 		out := make([]string, 0, len(names))
 		for _, name := range names {
-			id, has := lc.ids[name]
+			id, has := pc.labelIDsByName[name]
 			if !has {
 				return nil, false
 			}
@@ -170,72 +214,197 @@ func (lc *labelCache) idsFor(ctx context.Context, client *linearClient, names ..
 	if ids, ok := get(); ok {
 		return ids, true
 	}
-	if err := lc.resolve(ctx, client); err != nil {
+	if err := pc.resolve(ctx, client); err != nil {
 		slog.Error("label resolution failed", "err", err)
 		return nil, false
 	}
 	return get()
 }
 
-// ---------- Linear client ----------
-
-type linearClient struct {
-	apiKey string
-	http   *http.Client
+func (pc *planeCache) labelID(name string) string {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.labelIDsByName[name]
 }
 
-func newLinearClient(apiKey string) *linearClient {
-	return &linearClient{
-		apiKey: apiKey,
-		http:   &http.Client{Timeout: 15 * time.Second},
+func (pc *planeCache) labelName(id string) (string, bool) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	name, ok := pc.labelNamesByID[id]
+	return name, ok
+}
+
+func (pc *planeCache) stateName(id string) (string, bool) {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	name, ok := pc.stateNamesByID[id]
+	return name, ok
+}
+
+func (pc *planeCache) identifier() string {
+	pc.mu.Lock()
+	defer pc.mu.Unlock()
+	return pc.projectIdentifier
+}
+
+// ---------- Plane client ----------
+
+type planeClient struct {
+	apiKey    string
+	baseURL   string
+	workspace string
+	projectID string
+	http      *http.Client
+}
+
+func newPlaneClient(cfg config) *planeClient {
+	return &planeClient{
+		apiKey:    cfg.planeAPIKey,
+		baseURL:   strings.TrimRight(cfg.planeBaseURL, "/"),
+		workspace: cfg.planeWorkspace,
+		projectID: cfg.planeProjectID,
+		http:      &http.Client{Timeout: 15 * time.Second},
 	}
 }
 
-type graphqlResponse struct {
-	Data   json.RawMessage `json:"data"`
-	Errors []struct {
-		Message string `json:"message"`
-	} `json:"errors"`
+func (c *planeClient) projectPath(suffix string) string {
+	return fmt.Sprintf("/workspaces/%s/projects/%s/%s", c.workspace, c.projectID, suffix)
 }
 
-// graphQL runs one GraphQL operation. Linear personal API keys are
-// sent as the raw Authorization header value — no "Bearer" prefix.
-func (lc *linearClient) graphQL(ctx context.Context, query string, variables map[string]any, out any) error {
-	body, err := json.Marshal(map[string]any{"query": query, "variables": variables})
+func (c *planeClient) do(ctx context.Context, method, path string, body any, out any) error {
+	var rdr io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		rdr = bytes.NewReader(b)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, rdr)
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, linearEndpoint, bytes.NewReader(body))
-	if err != nil {
-		return err
+	req.Header.Set("X-API-Key", c.apiKey)
+	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", lc.apiKey)
-	resp, err := lc.http.Do(req)
+	resp, err := c.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("linear request: %w", err)
+		return fmt.Errorf("plane request: %w", err)
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return err
 	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("linear status %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		snippet := strings.TrimSpace(string(raw))
+		if len(snippet) > 512 {
+			snippet = snippet[:512]
+		}
+		return fmt.Errorf("plane status %d: %s", resp.StatusCode, snippet)
 	}
-	var gr graphqlResponse
-	if err := json.Unmarshal(raw, &gr); err != nil {
-		return fmt.Errorf("linear decode: %w", err)
-	}
-	if len(gr.Errors) > 0 {
-		return fmt.Errorf("linear error: %s", gr.Errors[0].Message)
-	}
-	if out != nil {
-		if err := json.Unmarshal(gr.Data, out); err != nil {
-			return fmt.Errorf("linear data decode: %w", err)
+	if out != nil && len(raw) > 0 {
+		if err := json.Unmarshal(raw, out); err != nil {
+			return fmt.Errorf("plane decode: %w", err)
 		}
 	}
 	return nil
+}
+
+type listEnvelope[T any] struct {
+	Results         []T    `json:"results"`
+	NextPageResults bool   `json:"next_page_results"`
+	NextCursor      string `json:"next_cursor"`
+}
+
+func (e *listEnvelope[T]) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if strings.HasPrefix(trimmed, "[") {
+		var arr []T
+		if err := json.Unmarshal(data, &arr); err != nil {
+			return err
+		}
+		e.Results = arr
+		return nil
+	}
+	type plain listEnvelope[T]
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	*e = listEnvelope[T](p)
+	return nil
+}
+
+type planeIssue struct {
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	SequenceID int      `json:"sequence_id"`
+	State      string   `json:"state"`
+	LabelIDs   []string `json:"label_ids"`
+	CreatedAt  string   `json:"created_at"`
+}
+
+func (c *planeClient) listLabels(ctx context.Context) ([]namedRef, error) {
+	var env listEnvelope[namedRef]
+	if err := c.do(ctx, http.MethodGet, c.projectPath("labels/"), nil, &env); err != nil {
+		return nil, err
+	}
+	return env.Results, nil
+}
+
+func (c *planeClient) listStates(ctx context.Context) ([]namedRef, error) {
+	var env listEnvelope[namedRef]
+	if err := c.do(ctx, http.MethodGet, c.projectPath("states/"), nil, &env); err != nil {
+		return nil, err
+	}
+	return env.Results, nil
+}
+
+func (c *planeClient) projectIdentifier(ctx context.Context) (string, error) {
+	var proj struct {
+		Identifier string `json:"identifier"`
+	}
+	if err := c.do(ctx, http.MethodGet, c.projectPath(""), nil, &proj); err != nil {
+		return "", err
+	}
+	return proj.Identifier, nil
+}
+
+func (c *planeClient) listIssues(ctx context.Context) ([]planeIssue, error) {
+	var all []planeIssue
+	cursor := ""
+	for page := 0; page < 10; page++ {
+		path := c.projectPath("issues/?per_page=100")
+		if cursor != "" {
+			path += "&cursor=" + url.QueryEscape(cursor)
+		}
+		var env listEnvelope[planeIssue]
+		if err := c.do(ctx, http.MethodGet, path, nil, &env); err != nil {
+			return nil, err
+		}
+		all = append(all, env.Results...)
+		if !env.NextPageResults || env.NextCursor == "" {
+			break
+		}
+		cursor = env.NextCursor
+	}
+	return all, nil
+}
+
+func (c *planeClient) createIssue(ctx context.Context, name, descriptionHTML string, labelIDs []string) (planeIssue, error) {
+	body := map[string]any{
+		"name":             name,
+		"description_html": descriptionHTML,
+		"label_ids":        labelIDs,
+	}
+	var iss planeIssue
+	if err := c.do(ctx, http.MethodPost, c.projectPath("issues/"), body, &iss); err != nil {
+		return planeIssue{}, err
+	}
+	return iss, nil
 }
 
 // ---------- helpers ----------
@@ -250,18 +419,52 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+// buildDescriptionHTML escapes user text, groups lines into
+// paragraphs on blank lines, and appends the site footer.
+func buildDescriptionHTML(description, email string) string {
+	normalized := strings.ReplaceAll(description, "\r\n", "\n")
+	normalized = strings.ReplaceAll(normalized, "\r", "\n")
+	var paras [][]string
+	var cur []string
+	for _, line := range strings.Split(normalized, "\n") {
+		if strings.TrimSpace(line) == "" {
+			if len(cur) > 0 {
+				paras = append(paras, cur)
+				cur = nil
+			}
+			continue
+		}
+		cur = append(cur, line)
+	}
+	if len(cur) > 0 {
+		paras = append(paras, cur)
+	}
+	var b strings.Builder
+	for _, p := range paras {
+		escaped := make([]string, len(p))
+		for i, line := range p {
+			escaped[i] = html.EscapeString(line)
+		}
+		b.WriteString("<p>")
+		b.WriteString(strings.Join(escaped, "<br>"))
+		b.WriteString("</p>")
+	}
+	b.WriteString("<p>Submitted via shippopotamuslabs.com</p>")
+	if email != "" {
+		b.WriteString("<p>Contact: ")
+		b.WriteString(html.EscapeString(email))
+		b.WriteString("</p>")
+	}
+	return b.String()
+}
+
 // ---------- CORS ----------
 
-// The frontend is served from the pages.dev origin today and from
-// the apex domain (and www) once its DNS lands; the Vite dev server
-// is allowed for local development. Per-deploy Pages preview URLs
-// (*.shippopotamus-labs.pages.dev) are allowed by suffix: only this
-// Pages project can mint names under it.
 var corsOrigins = map[string]bool{
 	"https://shippopotamus-labs.pages.dev": true,
 	"https://shippopotamuslabs.com":        true,
 	"https://www.shippopotamuslabs.com":    true,
-	"http://localhost:5173":                true, // Vite dev
+	"http://localhost:5173":                true,
 }
 
 func corsAllowed(origin string) bool {
@@ -293,9 +496,6 @@ func cors(next http.Handler) http.Handler {
 
 // ---------- rate limit (submissions) ----------
 
-// A modest per-IP sliding window keeps the public form from being
-// useful as a spam cannon. In-memory and per-instance: a speed bump,
-// not a security boundary.
 type rateLimiter struct {
 	mu     sync.Mutex
 	bucket map[string][]time.Time
@@ -326,11 +526,7 @@ func (rl *rateLimiter) allow(ip string) bool {
 	return true
 }
 
-// dailyCap counts successful submissions per UTC day. Only real
-// creations count: failed validation and honeypot hits never reach
-// it, and a Linear outage does not burn the day's budget. In-memory
-// and per-instance, like the rate limiter; the Cloud Run max-
-// instances cap bounds how far the true ceiling can multiply.
+// dailyCap counts successful submissions per UTC day.
 type dailyCap struct {
 	mu    sync.Mutex
 	day   string
@@ -376,8 +572,8 @@ func clientIP(r *http.Request) string {
 
 type server struct {
 	cfg    config
-	linear *linearClient // nil when unconfigured
-	labels *labelCache
+	plane  *planeClient // nil when unconfigured
+	cache  *planeCache
 	submit *rateLimiter
 	daily  *dailyCap
 }
@@ -391,30 +587,13 @@ type publicRequest struct {
 	CreatedAt string `json:"createdAt"`
 }
 
-type linearIssue struct {
-	Identifier string `json:"identifier"`
-	Title      string `json:"title"`
-	CreatedAt  string `json:"createdAt"`
-	State      struct {
-		Name string `json:"name"`
-	} `json:"state"`
-	Labels struct {
-		Nodes []struct {
-			Name string `json:"name"`
-		} `json:"nodes"`
-	} `json:"labels"`
-}
-
-// labelFilter builds a Linear IssueFilter clause requiring one label
-// by name: labels.some.name.eq.
-func labelFilter(name string) map[string]any {
-	return map[string]any{
-		"labels": map[string]any{
-			"some": map[string]any{
-				"name": map[string]any{"eq": name},
-			},
-		},
+// projectIdentifier returns the cached identifier, resolving once on miss.
+func (s *server) projectIdentifier(ctx context.Context) string {
+	if id := s.cache.identifier(); id != "" {
+		return id
 	}
+	_ = s.cache.resolve(ctx, s.plane)
+	return s.cache.identifier()
 }
 
 func (s *server) handleListRequests(w http.ResponseWriter, r *http.Request) {
@@ -441,69 +620,92 @@ func (s *server) handleListRequests(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	conds := []any{labelFilter(labelPublic)}
-	if app != "" {
-		conds = append(conds, labelFilter(appToLabel[app]))
-	}
-	if typ != "" {
-		conds = append(conds, labelFilter(typeToLabel[typ]))
-	}
-	var filter any = conds[0]
-	if len(conds) > 1 {
-		filter = map[string]any{"and": conds}
-	}
-
-	const query = `query ListIssues($filter: IssueFilter) {
-		issues(filter: $filter, first: 100) {
-			nodes {
-				identifier
-				title
-				createdAt
-				state { name }
-				labels { nodes { name } }
-			}
-		}
-	}`
-	var data struct {
-		Issues struct {
-			Nodes []linearIssue `json:"nodes"`
-		} `json:"issues"`
-	}
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	if err := s.linear.graphQL(ctx, query, map[string]any{"filter": filter}, &data); err != nil {
-		slog.Error("linear list failed", "err", err)
+	issues, err := s.plane.listIssues(ctx)
+	if err != nil {
+		slog.Error("plane list failed", "err", err)
 		writeErr(w, http.StatusBadGateway, "could not load requests right now")
 		return
 	}
 
-	out := make([]publicRequest, 0, len(data.Issues.Nodes))
-	for _, iss := range data.Issues.Nodes {
+	refreshed := false
+	refresh := func() {
+		if refreshed {
+			return
+		}
+		refreshed = true
+		_ = s.cache.resolve(ctx, s.plane)
+	}
+	labelName := func(id string) (string, bool) {
+		if name, ok := s.cache.labelName(id); ok {
+			return name, true
+		}
+		refresh()
+		return s.cache.labelName(id)
+	}
+	stateName := func(id string) string {
+		if name, ok := s.cache.stateName(id); ok {
+			return name
+		}
+		refresh()
+		name, _ := s.cache.stateName(id)
+		return name
+	}
+
+	publicID := s.cache.labelID(labelPublic)
+	if publicID == "" {
+		refresh()
+		publicID = s.cache.labelID(labelPublic)
+	}
+	identifier := s.projectIdentifier(ctx)
+
+	out := make([]publicRequest, 0, len(issues))
+	for _, iss := range issues {
+		hasPublic := false
 		var appSlug, reqType string
-		for _, l := range iss.Labels.Nodes {
-			if strings.HasPrefix(l.Name, "app:") {
-				appSlug = strings.TrimPrefix(l.Name, "app:")
+		for _, lid := range iss.LabelIDs {
+			name, ok := labelName(lid)
+			if publicID != "" {
+				if lid == publicID {
+					hasPublic = true
+				}
+			} else if ok && name == labelPublic {
+				hasPublic = true
 			}
-			if t, ok := labelToType[l.Name]; ok {
+			if !ok {
+				continue
+			}
+			if strings.HasPrefix(name, "app:") {
+				appSlug = strings.TrimPrefix(name, "app:")
+			}
+			if t, ok2 := labelToType[name]; ok2 {
 				reqType = t
 			}
 		}
+		if !hasPublic {
+			continue
+		}
 		// A public issue without its app and type labels cannot be
-		// presented honestly in the list; leave it out. (Submissions
-		// from this site are always fully labeled.)
+		// presented honestly in the list; leave it out.
 		if appSlug == "" || reqType == "" {
 			continue
 		}
+		if app != "" && appSlug != app {
+			continue
+		}
+		if typ != "" && reqType != typ {
+			continue
+		}
 		out = append(out, publicRequest{
-			ID:        iss.Identifier,
-			Title:     iss.Title,
+			ID:        fmt.Sprintf("%s-%d", identifier, iss.SequenceID),
+			Title:     iss.Name,
 			App:       appSlug,
 			Type:      reqType,
-			State:     iss.State.Name,
+			State:     stateName(iss.State),
 			CreatedAt: iss.CreatedAt,
 		})
 	}
-	// Newest first, regardless of the order Linear returned.
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt > out[j].CreatedAt })
 	if len(out) > 100 {
 		out = out[:100]
@@ -575,7 +777,7 @@ func (s *server) handleSubmitRequest(w http.ResponseWriter, r *http.Request) {
 
 	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 	defer cancel()
-	labelIDs, ok := s.labels.idsFor(ctx, s.linear,
+	labelIDs, ok := s.cache.idsFor(ctx, s.plane,
 		labelPublic, typeToLabel[body.Type], appToLabel[body.App], labelWebsite)
 	if !ok {
 		slog.Error("submission labels unavailable")
@@ -583,43 +785,18 @@ func (s *server) handleSubmitRequest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	description := body.Description + "\n\n---\nSubmitted via shippopotamuslabs.com"
-	if body.Email != "" {
-		description += "\nContact: " + body.Email
-	}
-
-	const mutation = `mutation CreateIssue($input: IssueCreateInput!) {
-		issueCreate(input: $input) {
-			success
-			issue { identifier }
-		}
-	}`
-	input := map[string]any{
-		"teamId":      s.cfg.linearTeamID,
-		"title":       body.Title,
-		"description": description,
-		"labelIds":    labelIDs,
-	}
-	var data struct {
-		IssueCreate struct {
-			Success bool `json:"success"`
-			Issue   struct {
-				Identifier string `json:"identifier"`
-			} `json:"issue"`
-		} `json:"issueCreate"`
-	}
-	if err := s.linear.graphQL(ctx, mutation, map[string]any{"input": input}, &data); err != nil {
-		slog.Error("linear create failed", "err", err)
-		writeErr(w, http.StatusBadGateway, "could not file the request right now")
-		return
-	}
-	if !data.IssueCreate.Success {
-		slog.Error("linear create reported failure")
+	descriptionHTML := buildDescriptionHTML(body.Description, body.Email)
+	iss, err := s.plane.createIssue(ctx, body.Title, descriptionHTML, labelIDs)
+	if err != nil {
+		slog.Error("plane create failed", "err", err)
 		writeErr(w, http.StatusBadGateway, "could not file the request right now")
 		return
 	}
 	s.daily.record()
-	writeJSON(w, http.StatusCreated, map[string]string{"id": data.IssueCreate.Issue.Identifier})
+	identifier := s.projectIdentifier(ctx)
+	writeJSON(w, http.StatusCreated, map[string]string{
+		"id": fmt.Sprintf("%s-%d", identifier, iss.SequenceID),
+	})
 }
 
 // ---------- misc handlers ----------
@@ -645,33 +822,27 @@ func main() {
 	cfg := loadConfig()
 	s := &server{
 		cfg:    cfg,
-		labels: &labelCache{},
+		cache:  &planeCache{},
 		submit: newRateLimiter(5, time.Hour),
 		daily:  newDailyCap(cfg.dailyLimit),
 	}
 	if cfg.configured() {
-		s.linear = newLinearClient(cfg.linearAPIKey)
-		// Resolve label IDs up front; failures are logged, and the
-		// handlers retry resolution on demand.
+		s.plane = newPlaneClient(cfg)
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 			defer cancel()
-			if err := s.labels.resolve(ctx, s.linear); err != nil {
-				slog.Error("startup label resolution failed", "err", err)
+			if err := s.cache.resolve(ctx, s.plane); err != nil {
+				slog.Error("startup plane resolution failed", "err", err)
 			} else {
-				slog.Info("linear labels resolved")
+				slog.Info("plane labels resolved")
 			}
 		}()
 	} else {
-		slog.Warn("LINEAR_API_KEY or LINEAR_TEAM_ID unset: requests endpoints run unconfigured")
+		slog.Warn("PLANE_API_KEY unset: requests endpoints run unconfigured")
 	}
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /", handleRoot)
-	// Both spellings: /healthz is conventional, but Google's frontend
-	// intercepts /healthz on *.run.app domains and returns its own
-	// 404 before the request reaches the container. /health is the
-	// path that works there.
 	mux.HandleFunc("GET /healthz", handleHealth)
 	mux.HandleFunc("GET /health", handleHealth)
 	mux.HandleFunc("GET /api/requests", s.handleListRequests)

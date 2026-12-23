@@ -20,7 +20,7 @@ shippopotamus-labs-site/
 |------|------------|
 | `/` | Studio home: intro, one section per app with its current status, follow-along (Reddit) |
 | `/stratum` `/bloviate` `/enclave` | Per-app pages: description, features, screenshots where real ones exist, status, links, and a door into that app's requests |
-| `/requests` | Public feature requests and bug reports (from Linear, via the API) plus the submission form |
+| `/requests` | Public feature requests and bug reports (from Plane, via the API) plus the submission form |
 | `/contact` | Email, Reddit, and a pointer to Requests |
 | `/enclave/subscribe` | Enclave subscription account: Google sign-in against Firebase project `enclave-497101` (same uid as the Android app) |
 
@@ -38,9 +38,9 @@ pages that do not load Firebase. Marketing routes still do not initialize
 Firebase themselves. No Stripe secrets or Firebase Admin SDK ship in the web
 bundle; subscription checkout uses HTTPS callables in a later phase.
 
-## How public requests work (the Linear label scheme)
+## How public requests work (the Plane label scheme)
 
-Requests live in Linear. The Go API is a filtered public window onto them, and
+Requests live in Plane. The Go API is a filtered public window onto them, and
 labels are the whole mechanism:
 
 | Label | Meaning |
@@ -54,17 +54,17 @@ Rules the API enforces:
 
 - The public list returns only issues that carry the `public` label, an app
   label, and a type label, newest first, max 100.
-- It exposes only the issue number (e.g. `STR-123`), title, app, type,
-  workflow state name, and creation date. Descriptions, comments, assignees,
-  and internal URLs stay in Linear.
+- It exposes only the issue identifier (e.g. `SITE-9`), title, app, type,
+  workflow state name, and creation date. Descriptions and internal IDs
+  stay in Plane.
 - Website submissions are born public: the form creates the issue with all
   four labels already attached.
-- To hide anything, remove its `public` label in Linear. It disappears from
+- To hide anything, remove its `public` label in Plane. It disappears from
   the site on the next page load. To feature an existing backlog issue
   publicly, add `public` plus its app and type labels.
 
 Label names are resolved to IDs by the API at startup and retried on demand.
-Renames in Linear are picked up on restart.
+Renames in Plane are picked up on restart.
 
 ## API
 
@@ -79,20 +79,19 @@ Renames in Linear are picked up on restart.
   field returns `202` and creates nothing (spam trap). Submissions are
   rate-limited to 5 per hour per IP, in memory. A daily cap also applies;
   hitting it returns `429` and points the sender at the support email.
-- A successful POST creates the Linear issue (single team, `LINEAR_TEAM_ID`)
-  and returns `201 {"id": "STR-123"}`. The issue description is the submitted
+- A successful POST creates a Plane issue in project `PLANE_PROJECT_ID`
+  and returns `201 {"id": "SITE-9"}`. The issue description is the submitted
   details plus a `Submitted via shippopotamuslabs.com` footer, with the
   contact email appended when one was provided.
-- Unconfigured behavior (no `LINEAR_API_KEY` or `LINEAR_TEAM_ID`): GET
+- Unconfigured behavior (no `PLANE_API_KEY`): GET
   returns `200 []` with header `X-Requests-Configured: false`; POST returns
   `503 {"error":"requests are not configured yet"}`. The frontend turns both
   into a "requests are opening soon" message.
 - CORS allows `https://shippopotamuslabs.com`,
   `https://www.shippopotamuslabs.com`, and `http://localhost:5173`.
 
-Linear notes: the API talks GraphQL (`https://api.linear.app/graphql`).
-Personal API keys go in the raw `Authorization: <key>` header, with no
-`Bearer` prefix.
+Plane notes: the API talks REST (`https://api.plane.so/api/v1`) with the
+key in the `X-API-Key: <key>` header.
 
 ## Local development
 
@@ -125,20 +124,20 @@ not configured yet; the rest of the site still loads.
 
 Run web tests: `cd web && npm test`. Build: `cd web && npm run build`.
 
-To use the real Linear flow locally, export a key and team id before `go run .`:
+To use the real Plane flow locally, export a key before `go run .`:
 
 ```bash
-LINEAR_API_KEY=lin_api_... LINEAR_TEAM_ID=<team-uuid> go run .
+PLANE_API_KEY=plane_api_... go run .
 ```
 
 ## Deploy checklist
 
-One manual prerequisite first, in Linear, once:
+One manual prerequisite first, in Plane, once:
 
-1. Create the labels: `public`, `website`, `feature-request`, `bug-report`,
-   `app:stratum`, `app:bloviate`, `app:enclave`.
-2. Create a Linear API key (Settings, API, Personal API keys).
-3. Note the team ID for the team website submissions should land in.
+1. Create a Plane API key in workspace settings.
+2. The labels already exist in the `SITE` project: `public`, `website`,
+   `feature-request`, `bug-report`, `app:stratum`, `app:bloviate`,
+   `app:enclave`.
 
 API to Cloud Run:
 
@@ -146,7 +145,7 @@ API to Cloud Run:
 cd api
 gcloud run deploy shippopotamus-api \
   --source . --region us-east1 \
-  --set-env-vars LINEAR_API_KEY=lin_api_...,LINEAR_TEAM_ID=<team-uuid>
+  --set-env-vars PLANE_API_KEY=plane_api_...
 ```
 
 Web to Cloudflare Pages (GitHub Actions):
